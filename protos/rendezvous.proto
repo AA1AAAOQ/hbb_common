@@ -99,6 +99,9 @@ message TestNatRequest {
 message TestNatResponse {
   int32 port = 1; 
   ConfigUpdate cu = 2; // for mobile
+  // Full source address the server observed (AddrMangle). STUN-equivalent: lets a client learn
+  // its mapped ip:port per UDP socket, which is what multi-socket punching needs.
+  bytes socket_addr = 3;
 }
 
 enum NatType {
