@@ -168,6 +168,10 @@ static DEFAULT_ICE_SERVERS: [&str; 4] = [
     "stun:stun.nextcloud.com:443",
 ];
 
+/// Domain separator for the STUN credentials derived from the licence key. A distinct value keeps
+/// these derivations from ever colliding with another feature that hashes the same key.
+const STUN_CREDENTIALS_DOMAIN: &[u8] = b"rdstun-v1";
+
 lazy_static::lazy_static! {
     static ref SESSIONS: Arc::<Mutex<HashMap<String, WebRTCStream>>> = Default::default();
 
@@ -519,6 +523,36 @@ impl WebRTCStream {
             .collect()
     }
 
+    /// The USERNAME and MESSAGE-INTEGRITY key our STUN requests are signed with.
+    ///
+    /// Derived from the licence key both this client and its rendezvous server already hold, so a
+    /// self-hosted STUN responder can require them without any extra setting, and every
+    /// deployment gets a different one. `None` when no key is configured: the plain request is
+    /// then sent, which is what a public STUN server expects.
+    ///
+    /// The username is a digest of the key, not the key itself, so a responder that logs an
+    /// unexplained request never records the licence key. The HMAC key is a separate derivation,
+    /// so seeing one does not yield the other. Both use BLAKE2b through `sodiumoxide`, which the
+    /// server already links, so the same code computes them on either side.
+    pub fn stun_credentials() -> Option<(String, Vec<u8>)> {
+        // `OPTION_KEY` lives in the client's `base` crate, which depends on this one, so the
+        // option name is spelled out here rather than imported.
+        let licence = config::Config::get_option("key");
+        if licence.is_empty() {
+            return None;
+        }
+        let derived = |label: &[u8]| {
+            use crate::sodiumoxide::crypto::generichash;
+            let mut state = generichash::State::new(Some(32), None).ok()?;
+            state.update(STUN_CREDENTIALS_DOMAIN).ok()?;
+            state.update(label).ok()?;
+            state.update(licence.as_bytes()).ok()?;
+            Some(state.finalize().ok()?.as_ref().to_vec())
+        };
+        let username = BASE64_STANDARD.encode(derived(b"username")?);
+        Some((username, derived(b"integrity-key")?))
+    }
+
     /// Split out from `get_ice_servers` so parsing can be exercised without touching the
     /// process-global, on-disk-persisted option — the tests run in parallel threads of one
     /// process, so a test that rewrote it raced every peer connection another test was building.
@@ -633,6 +667,13 @@ impl WebRTCStream {
         let mut s = SettingEngine::default();
         s.detach_data_channels();
         s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        // Sign the STUN requests when this deployment runs its own STUN responder that checks
+        // them. The credentials are derived from the licence key both sides already share, so no
+        // extra option is needed and a public STUN server (which checks nothing) still answers:
+        // it ignores attributes it does not understand.
+        if let Some((username, key)) = Self::stun_credentials() {
+            s.set_stun_credentials(username, key);
+        }
         // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
         // desktop controller keeps the crate default so it stays an unchanged comparison
         // point while the persistence experiment runs on the controlled side.
